@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"net/http"
+	"path"
 	"time"
 
 	"github.com/felipedenardo/estaby-common/pkg/metrics"
@@ -28,12 +29,18 @@ type Options struct {
 // serviço só se preocupa com as próprias rotas e seus middlewares.
 func New(logger zerolog.Logger, opts Options, register func(api *gin.RouterGroup)) *http.Server {
 	r := gin.New()
+
+	// A ordem importa. O log e as métricas vêm por fora do Recovery: o panic
+	// sobe pela pilha de middlewares, e só quem está por fora dele vê o 500 que
+	// ele responde. Com o Recovery no topo, o panic não contaria como erro em
+	// lugar nenhum.
+	healthRoute := path.Join("/", opts.BasePath, "api/v1/health")
 	r.Use(
-		gin.Recovery(),
-		middleware.RequestLogger(logger),
+		middleware.RequestLogger(logger, metrics.Path, healthRoute),
+		metrics.HTTPMiddleware(opts.ServiceName),
+		middleware.Recovery(),
 		middleware.MaxBodyBytes(opts.MaxBodyBytes),
 		middleware.SecurityHeaders(),
-		metrics.HTTPMiddleware(opts.ServiceName),
 	)
 
 	// Fora do BasePath de propósito: o Kong roteia por /estaby-<serviço>,

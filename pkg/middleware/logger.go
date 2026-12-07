@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -20,18 +21,32 @@ var sensitiveName = regexp.MustCompile(`(?i)(token|secret|password|senha|code|ke
 
 const redacted = "<oculto>"
 
-func RequestLogger(logger zerolog.Logger) gin.HandlerFunc {
+// RequestLogger escreve uma linha por chamada: método, rota, status, tempo e,
+// quando houve, o motivo do erro (c.Error, anotado pelo RespondInternalError e
+// pelo Recovery) e a pilha do panic. O motivo vai na mesma linha da chamada:
+// numa linha à parte, no meio do log de todos os serviços, não se saberia de
+// qual chamada ele é.
+//
+// quietRoutes são rotas (o template, como em c.FullPath) cuja chamada que deu
+// certo não vai para o log: o scrape do Prometheus e o healthcheck do Docker
+// seriam a maior parte do log de um serviço parado. Se uma delas falhar, a
+// linha sai como qualquer outra.
+func RequestLogger(logger zerolog.Logger, quietRoutes ...string) gin.HandlerFunc {
+	quiet := make(map[string]struct{}, len(quietRoutes))
+	for _, route := range quietRoutes {
+		quiet[route] = struct{}{}
+	}
+
 	return func(c *gin.Context) {
 		start := time.Now()
 
-		// Process request
 		c.Next()
 
-		// Fill metrics
-		latency := time.Since(start)
 		statusCode := c.Writer.Status()
-		clientIP := c.ClientIP()
-		method := c.Request.Method
+		route := c.FullPath()
+		if _, ok := quiet[route]; ok && statusCode < http.StatusBadRequest {
+			return
+		}
 
 		entry := logger.Info()
 		if statusCode >= 400 && statusCode < 500 {
@@ -40,15 +55,27 @@ func RequestLogger(logger zerolog.Logger) gin.HandlerFunc {
 			entry = logger.Error()
 		}
 
-		// Log entry with rich metadata
-		entry.
-			Str("method", method).
+		entry = entry.
+			Str("method", c.Request.Method).
 			Str("path", loggedPath(c)).
 			Int("status", statusCode).
-			Dur("latency", latency).
-			Str("ip", clientIP).
-			Str("user_agent", c.Request.UserAgent()).
-			Msg("HTTP Request")
+			Dur("latency", time.Since(start)).
+			Str("ip", c.ClientIP()).
+			Str("user_agent", c.Request.UserAgent())
+
+		// Template da rota ("/customers/:id"): é por ele que se filtra o log de
+		// um endpoint, igual às métricas. Vazio quando nenhuma rota casou.
+		if route != "" {
+			entry = entry.Str("route", route)
+		}
+		if len(c.Errors) > 0 {
+			entry = entry.Str("error", strings.Join(c.Errors.Errors(), "; "))
+		}
+		if stack, ok := c.Get(panicStackKey); ok {
+			entry = entry.Interface("stack", stack)
+		}
+
+		entry.Msg("HTTP Request")
 	}
 }
 

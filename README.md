@@ -20,7 +20,7 @@ algo falha.
 
 | pacote | o que entrega | explicação |
 |---|---|---|
-| `pkg/httpserver` | `*http.Server` padrão: recovery, request logger, limite de corpo, security headers, métricas, Swagger opcional e `/health` | [servidor HTTP](docs/design.md#servidor-http-e-métricas) |
+| `pkg/httpserver` | `*http.Server` padrão: request logger, métricas, recovery (nessa ordem, para o panic contar), limite de corpo, security headers, Swagger opcional e `/health` | [servidor HTTP](docs/design.md#servidor-http-e-métricas) |
 | `pkg/middleware` | autenticação de usuário (RS256 + revogação), papel, permissão, unidade da rota, plano, cliente da sessão, comprovante de exclusão da conta, token de serviço, limite de corpo, security headers | [autenticação](docs/design.md#autenticação-de-usuário) |
 | `pkg/security` | assinatura e validação do token de serviço e do comprovante de exclusão, chaves PEM, revogação no Redis | [token de serviço](docs/design.md#token-de-serviço-chamada-interna) |
 | `pkg/routecheck` | **só em teste:** rota com permissão ou papel fica sob `/:establishmentID` com `RequireEstablishmentContext` | [routecheck](docs/design.md#conferência-das-rotas-routecheck) |

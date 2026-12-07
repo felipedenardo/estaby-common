@@ -25,15 +25,19 @@ monte a autorização do seu jeito.
 
 ```mermaid
 flowchart LR
-    req["requisição"] --> rec["recovery"] --> log["request logger"] --> body["limite de corpo"] --> sec["security headers"] --> met["métricas"]
-    met --> auth["AuthMiddleware<br/>RS256 + revogação"]
+    req["requisição"] --> log["request logger"] --> met["métricas"] --> rec["recovery"] --> body["limite de corpo"] --> sec["security headers"]
+    sec --> auth["AuthMiddleware<br/>RS256 + revogação"]
     auth --> tenant["RequireEstablishmentContext<br/>establishment do token = da rota"]
     tenant --> perm["RequirePermission / RequireRole"]
     perm --> h["handler do serviço"]
 ```
 
-Tudo até `métricas` vem do `httpserver.New`; os três de autorização o serviço
-monta nas próprias rotas.
+Tudo até `security headers` vem do `httpserver.New`; os três de autorização o
+serviço monta nas próprias rotas.
+
+- **O log e as métricas vêm por fora do recovery.** O panic sobe pela cadeia, e só quem está por fora do recovery vê o 500 que ele responde: assim o panic conta na taxa de erro e sai no log, com o motivo e a pilha (`stack`).
+- **O motivo do erro vai na linha de acesso da chamada.** `RespondInternalError` e o recovery anotam o erro no contexto (`c.Error`), e o request logger escreve `route`, `status` e `error` numa linha só.
+- **O `/metrics` e o `/health` que deram certo não vão para o log**: o scrape e o healthcheck seriam a maior parte das linhas de um serviço parado.
 
 ## Autenticação de usuário
 
@@ -310,7 +314,7 @@ corpo padrão `{status, message, data, meta, errors}`:
 
 | helper | status | mensagem |
 |---|---|---|
-| `RespondInternalError` | 500 (ou 408/499 em timeout/cancelamento) | "Algo deu errado do nosso lado…"; o erro real vai para o log |
+| `RespondInternalError` | 500 (ou 408/499 em timeout/cancelamento) | "Algo deu errado do nosso lado…"; o erro real vai para a linha de acesso da chamada (campo `error`) |
 | `RespondNotFound` | 404 | "Não encontrado." |
 | `RespondBindingError` | 400 | "Os dados enviados estão em um formato inválido."; o texto do parser JSON vai para o log, não para a resposta |
 | `RespondValidation` | 400 | "Confira os dados informados." + erros por campo, em português |

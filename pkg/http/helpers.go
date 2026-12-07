@@ -65,20 +65,25 @@ func RespondClientCancelled(c *gin.Context) {
 	c.JSON(499, response.NewFailCustom(response.MsgCancelled, nil))
 }
 
+// RespondInternalError responde 500 com a mensagem genérica e anota o motivo na
+// chamada (c.Error): o RequestLogger o escreve na linha de acesso, com o
+// serviço, a rota e o status. Quem chamou nunca vê o motivo, que pode trazer
+// SQL, nome de tabela ou endereço interno.
 func RespondInternalError(c *gin.Context, err error) {
+	if err != nil {
+		_ = c.Error(err)
+	}
+
 	if errors.Is(err, context.DeadlineExceeded) {
-		zlog.Warn().Err(err).Msg("Operation timed out")
 		RespondTimeout(c)
 		return
 	}
 
 	if errors.Is(err, context.Canceled) {
-		zlog.Info().Msg("Client cancelled the request")
 		RespondClientCancelled(c)
 		return
 	}
 
-	zlog.Error().Err(err).Msg("Unhandled server error")
 	c.JSON(http.StatusInternalServerError, response.NewInternalErr())
 }
 
