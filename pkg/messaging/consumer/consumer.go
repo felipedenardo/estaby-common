@@ -7,6 +7,10 @@
 // mensagem por vez (NewSingle) recebe uma só, o de lote (New) entrega o lote
 // inteiro ao handler, e as confirmações de cada recebida saem numa chamada
 // para apagar e numa para adiar.
+//
+// Cada lote tratado é um span. A mensagem que chega sozinha continua o trace de
+// quem a publicou (atributo traceparent); o ctx que o handler recebe leva esse
+// span, e as chamadas que ele fizer entram no mesmo trace.
 package consumer
 
 import (
@@ -14,13 +18,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/felipedenardo/estaby-common/pkg/metrics"
+	"github.com/felipedenardo/estaby-common/pkg/tracing"
 	"github.com/rs/zerolog"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -140,6 +149,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 			WaitTimeSeconds:             waitTimeSeconds,
 			VisibilityTimeout:           c.opts.VisibilityTimeout,
 			MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameApproximateReceiveCount},
+			MessageAttributeNames:       tracing.SQSAttributeNames,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -165,13 +175,23 @@ func (c *Consumer) Start(ctx context.Context) error {
 // process trata o lote e confirma cada mensagem: as tratadas são apagadas
 // numa chamada, as que falharam de passagem são adiadas noutra.
 func (c *Consumer) process(ctx context.Context, messages []types.Message) {
+	ctx, span := c.startSpan(ctx, messages)
+	defer span.End()
+	logger := c.logger
+	if traceID := tracing.TraceID(ctx); traceID != "" {
+		logger = logger.With().Str("trace_id", traceID).Logger()
+	}
+
 	var results []error
-	// O erro conjunto só classifica a execução nas métricas; cada mensagem é
-	// conferida pelo próprio desfecho logo abaixo.
-	_ = metrics.Observe(c.opts.Name, func() error {
+	// O erro conjunto classifica a execução nas métricas e no span; cada
+	// mensagem é conferida pelo próprio desfecho logo abaixo.
+	failed := metrics.Observe(c.opts.Name, func() error {
 		results = c.handle(ctx, messages)
 		return errors.Join(results...)
 	})
+	if failed != nil {
+		span.SetStatus(codes.Error, failed.Error())
+	}
 
 	var done []types.DeleteMessageBatchRequestEntry
 	var later []types.ChangeMessageVisibilityBatchRequestEntry
@@ -188,10 +208,10 @@ func (c *Consumer) process(ctx context.Context, messages []types.Message) {
 		case err == nil:
 			done = append(done, types.DeleteMessageBatchRequestEntry{Id: id, ReceiptHandle: message.ReceiptHandle})
 		case IsPermanent(err):
-			c.logger.Error().Err(err).Str("message_id", aws.ToString(message.MessageId)).
+			logger.Error().Err(err).Str("message_id", aws.ToString(message.MessageId)).
 				Msg("SQS message refused; it goes to the DLQ when its receives run out")
 		default:
-			c.logger.Error().Err(err).Str("message_id", aws.ToString(message.MessageId)).
+			logger.Error().Err(err).Str("message_id", aws.ToString(message.MessageId)).
 				Msg("SQS message processing failed; postponed")
 			later = append(later, types.ChangeMessageVisibilityBatchRequestEntry{
 				Id: id, ReceiptHandle: message.ReceiptHandle, VisibilityTimeout: int32(retryDelay(message).Seconds()),
@@ -200,6 +220,40 @@ func (c *Consumer) process(ctx context.Context, messages []types.Message) {
 	}
 	c.delete(ctx, done)
 	c.postpone(ctx, later)
+}
+
+// startSpan abre o span do lote, com o nome do consumidor. A mensagem que vem
+// sozinha continua o trace de quem a publicou: o span fica filho do
+// traceparent dela. Num lote, cada mensagem pode vir de um trace diferente, e
+// o span aponta para todos (links) sem ser filho de nenhum.
+func (c *Consumer) startSpan(ctx context.Context, messages []types.Message) (context.Context, trace.Span) {
+	opts := []trace.SpanStartOption{
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "aws_sqs"),
+			attribute.String("messaging.operation.type", "process"),
+			attribute.String("messaging.destination.name", queueName(c.opts.QueueURL)),
+			attribute.Int("messaging.batch.message_count", len(messages)),
+		),
+	}
+	parent := ctx
+	if len(messages) == 1 {
+		parent = tracing.FromSQS(ctx, messages[0].MessageAttributes)
+		opts = append(opts, trace.WithAttributes(attribute.String("messaging.message.id", aws.ToString(messages[0].MessageId))))
+	} else {
+		for _, message := range messages {
+			sc := trace.SpanContextFromContext(tracing.FromSQS(context.Background(), message.MessageAttributes))
+			if sc.IsValid() {
+				opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
+			}
+		}
+	}
+	return tracing.Tracer().Start(parent, c.opts.Name, opts...)
+}
+
+// queueName é o nome da fila, o fim da URL dela.
+func queueName(queueURL string) string {
+	return queueURL[strings.LastIndex(queueURL, "/")+1:]
 }
 
 // errMissingResult é a mensagem para a qual o handler não devolveu desfecho:

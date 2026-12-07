@@ -17,6 +17,7 @@ publicar uma versão, ver o [README](../README.md).
 - [Cache com invalidação por geração](#cache-com-invalidação-por-geração)
 - [Respostas e erros](#respostas-e-erros)
 - [Servidor HTTP e métricas](#servidor-http-e-métricas)
+- [Trace entre os serviços](#trace-entre-os-serviços)
 
 ## Pipeline de uma requisição autenticada
 
@@ -342,3 +343,26 @@ srv := httpserver.New(logger, httpserver.Options{
 - `/meu-servico/api/v1/health` e, com `Swagger`, `/meu-servico/swagger/*`.
 - `/metrics` fica na raiz, fora do `BasePath`: o Prometheus raspa pela rede interna, e o Kong não roteia.
 - **Worker sem HTTP de negócio:** `metrics.NewServer(port)` sobe só o `/metrics`. Laços periódicos medem cada rodada com `metrics.Observe("nome_do_job", fn)` e contam falhas parciais com `metrics.Failure`.
+
+## Trace entre os serviços
+
+O trace mostra o caminho de uma chamada pelos serviços, pelas filas e pelos
+workers, com o tempo de cada parte. O `pkg/tracing` liga o envio
+(OpenTelemetry, OTLP por HTTP) e leva o contexto de um serviço ao outro; os
+pacotes que atravessam a fronteira (`httpserver`, `servicecall`, `consumer`,
+`outbox`) já abrem os spans.
+
+```go
+// no bootstrap da API e do worker, antes do resto subir
+shutdown := tracing.Setup("sales-api", logger)
+lc.Append(fx.Hook{OnStop: func(ctx context.Context) error { shutdown(ctx); return nil }})
+```
+
+- **Destino e amostragem** vêm das variáveis padrão do OpenTelemetry (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER`). Sem o destino, nada é gravado, e o custo é o de uma chamada vazia.
+- **O trace não segura o serviço:** erro ao ligar fica no log e o processo sobe sem trace. O envio é em segundo plano; com o coletor fora, os spans se perdem com um aviso no log.
+- **Por onde o contexto viaja:**
+  - HTTP: o `httpserver` lê o cabeçalho `traceparent` (W3C) e abre o span da chamada, menos no `/health` e no `/metrics`; o `servicecall` abre o span de saída e manda o cabeçalho.
+  - SQS: `tracing.SQSAttributes(ctx)` vira os atributos da mensagem, e o publisher direto do serviço os manda. O `consumer` pede esses atributos no recebimento e abre o span da mensagem como filho de quem publicou. Num lote, o span liga cada mensagem de origem (link) em vez de escolher um pai.
+  - Outbox: o repositório grava `tracing.TraceParent(ctx)` na coluna `trace_parent` junto do evento, e o relay abre o span `publish <fila>` com esse pai e manda os atributos. O SQS conta os atributos no limite de 256 KiB, por isso o relay reserva `tracing.SQSAttributeBytes` por mensagem.
+- **O log leva o trace:** a linha de cada chamada (`RequestLogger`) e a da mensagem que falhou no `consumer` saem com `trace_id`, e o Grafana abre o trace a partir dela.
+- **Em teste:** `tracingtest.Record(t)` grava os spans em memória e devolve o provider de antes no fim do teste.

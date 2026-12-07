@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/felipedenardo/estaby-common/pkg/tracing"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
 )
@@ -21,11 +22,11 @@ var sensitiveName = regexp.MustCompile(`(?i)(token|secret|password|senha|code|ke
 
 const redacted = "<oculto>"
 
-// RequestLogger escreve uma linha por chamada: método, rota, status, tempo e,
-// quando houve, o motivo do erro (c.Error, anotado pelo RespondInternalError e
-// pelo Recovery) e a pilha do panic. O motivo vai na mesma linha da chamada:
-// numa linha à parte, no meio do log de todos os serviços, não se saberia de
-// qual chamada ele é.
+// RequestLogger escreve uma linha por chamada: método, rota, status, tempo, o
+// trace_id e, quando houve, o motivo do erro (c.Error, anotado pelo
+// RespondInternalError e pelo Recovery) e a pilha do panic. O motivo vai na
+// mesma linha da chamada: numa linha à parte, no meio do log de todos os
+// serviços, não se saberia de qual chamada ele é.
 //
 // quietRoutes são rotas (o template, como em c.FullPath) cuja chamada que deu
 // certo não vai para o log: o scrape do Prometheus e o healthcheck do Docker
@@ -73,6 +74,11 @@ func RequestLogger(logger zerolog.Logger, quietRoutes ...string) gin.HandlerFunc
 		}
 		if stack, ok := c.Get(panicStackKey); ok {
 			entry = entry.Interface("stack", stack)
+		}
+		// O trace da chamada: no Grafana, a linha leva ao caminho inteiro dela
+		// pelos serviços.
+		if traceID := tracing.TraceID(c.Request.Context()); traceID != "" {
+			entry = entry.Str("trace_id", traceID)
 		}
 
 		entry.Msg("HTTP Request")

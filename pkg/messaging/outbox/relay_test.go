@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/felipedenardo/estaby-common/pkg/tracing"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
@@ -58,6 +59,8 @@ type fakeQueue struct {
 	calls  [][]string
 	refuse map[string]bool
 	err    error
+	// attributes guarda os atributos de cada mensagem enviada, pelo corpo.
+	attributes map[string]map[string]types.MessageAttributeValue
 }
 
 func (q *fakeQueue) SendMessageBatch(_ context.Context, params *sqs.SendMessageBatchInput, _ ...func(*sqs.Options)) (*sqs.SendMessageBatchOutput, error) {
@@ -66,6 +69,10 @@ func (q *fakeQueue) SendMessageBatch(_ context.Context, params *sqs.SendMessageB
 	for _, entry := range params.Entries {
 		body := aws.ToString(entry.MessageBody)
 		bodies = append(bodies, body)
+		if q.attributes == nil {
+			q.attributes = map[string]map[string]types.MessageAttributeValue{}
+		}
+		q.attributes[body] = entry.MessageAttributes
 		if senderFault, refused := q.refuse[body]; refused {
 			out.Failed = append(out.Failed, types.BatchResultErrorEntry{Id: entry.Id, Code: aws.String("InvalidMessageContents"), SenderFault: senderFault})
 			continue
@@ -141,7 +148,7 @@ func TestDrain_CorpoGrandeDemaisViraFailedSemEnviar(t *testing.T) {
 // A soma dos corpos de um envio também tem teto: o que não cabe fica para a
 // próxima passada, em vez de um segundo envio na mesma.
 func TestDrain_OQueNaoCabeNoEnvioFicaParaAProxima(t *testing.T) {
-	half := strings.Repeat("x", maxBatchBytes/2)
+	half := strings.Repeat("x", maxBatchBytes/2-tracing.SQSAttributeBytes)
 	evs := events(half, half, "c")
 	store, queue := &fakeStore{pending: evs}, &fakeQueue{}
 

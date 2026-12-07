@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	swaggerFiles "github.com/swaggo/files"
 	ginSwagger "github.com/swaggo/gin-swagger"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
 
 // Options configura o servidor HTTP padrão dos serviços Estaby.
@@ -22,8 +23,8 @@ type Options struct {
 	Swagger      bool
 }
 
-// New monta um *http.Server com o stack padrão dos serviços: recovery,
-// request logger, limite de corpo, security headers, métricas, swagger
+// New monta um *http.Server com o stack padrão dos serviços: trace, request
+// logger, métricas, recovery, limite de corpo, security headers, swagger
 // opcional e endpoint de health. O registro das rotas de negócio fica a cargo do
 // callback register, que recebe o grupo /api/v1 já criado — assim cada
 // serviço só se preocupa com as próprias rotas e seus middlewares.
@@ -33,9 +34,16 @@ func New(logger zerolog.Logger, opts Options, register func(api *gin.RouterGroup
 	// A ordem importa. O log e as métricas vêm por fora do Recovery: o panic
 	// sobe pela pilha de middlewares, e só quem está por fora dele vê o 500 que
 	// ele responde. Com o Recovery no topo, o panic não contaria como erro em
-	// lugar nenhum.
+	// lugar nenhum. O trace vem antes de todos: abre o span da chamada (filho
+	// do traceparent de quem chamou, se veio um), e o log da chamada sai com o
+	// trace_id dele.
 	healthRoute := path.Join("/", opts.BasePath, "api/v1/health")
 	r.Use(
+		otelgin.Middleware(opts.ServiceName, otelgin.WithFilter(func(req *http.Request) bool {
+			// O scrape e o healthcheck seriam a maioria dos traces de um serviço
+			// calmo, sem dizer nada.
+			return req.URL.Path != metrics.Path && req.URL.Path != healthRoute
+		})),
 		middleware.RequestLogger(logger, metrics.Path, healthRoute),
 		metrics.HTTPMiddleware(opts.ServiceName),
 		middleware.Recovery(),

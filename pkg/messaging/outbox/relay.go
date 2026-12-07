@@ -6,25 +6,35 @@
 // Cada passada é uma leitura de até 10 eventos, um envio em lote e uma escrita
 // por desfecho (publicados, recusados, a tentar de novo) — sem banco nem fila
 // dentro de laço.
+//
+// O evento guarda o trace de quem o gravou (Event.TraceParent). A publicação de
+// cada um é um span filho dele, e a mensagem leva esse span no atributo
+// traceparent: quem consome continua o mesmo trace.
 package outbox
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/felipedenardo/estaby-common/pkg/metrics"
+	"github.com/felipedenardo/estaby-common/pkg/tracing"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
 	// batchSize é o máximo do SQS por envio em lote: uma passada, um envio.
 	batchSize = 10
 	// maxMessageBytes é o maior corpo que a fila aceita; maxBatchBytes, a
-	// soma dos corpos de um envio.
+	// soma dos corpos de um envio. Os dois contam também os atributos da
+	// mensagem: cada evento ocupa o corpo mais os atributos do trace.
 	maxMessageBytes = 256 * 1024
 	maxBatchBytes   = 256 * 1024
 
@@ -59,6 +69,9 @@ type Event struct {
 	Type string
 	// Body é publicado como veio.
 	Body string
+	// TraceParent é o trace de quem gravou o evento (tracing.TraceParent no
+	// ctx da gravação); vazio quando não havia trace.
+	TraceParent string
 }
 
 // Store é o outbox de um serviço, sempre em lote: cada método é uma consulta
@@ -198,12 +211,13 @@ func (r *Relay) drain(ctx context.Context) (pass, error) {
 func split(events []Event) (batch, oversized []Event, left int) {
 	size := 0
 	for _, event := range events {
+		eventSize := len(event.Body) + tracing.SQSAttributeBytes
 		switch {
-		case len(event.Body) > maxMessageBytes:
+		case eventSize > maxMessageBytes:
 			oversized = append(oversized, event)
-		case len(batch) < batchSize && size+len(event.Body) <= maxBatchBytes:
+		case len(batch) < batchSize && size+eventSize <= maxBatchBytes:
 			batch = append(batch, event)
-			size += len(event.Body)
+			size += eventSize
 		default:
 			left++
 		}
@@ -217,18 +231,32 @@ type sendOutcome struct {
 
 func (r *Relay) send(ctx context.Context, batch []Event) (sendOutcome, error) {
 	byID := make(map[string]Event, len(batch))
+	spans := make(map[string]trace.Span, len(batch))
 	entries := make([]types.SendMessageBatchRequestEntry, 0, len(batch))
 	ids := make([]uuid.UUID, 0, len(batch))
 	for _, event := range batch {
-		byID[event.ID.String()] = event
+		id := event.ID.String()
+		eventCtx, span := r.startSpan(ctx, event)
+		byID[id] = event
+		spans[id] = span
 		ids = append(ids, event.ID)
-		entries = append(entries, types.SendMessageBatchRequestEntry{Id: aws.String(event.ID.String()), MessageBody: aws.String(event.Body)})
+		entries = append(entries, types.SendMessageBatchRequestEntry{
+			Id: aws.String(id), MessageBody: aws.String(event.Body), MessageAttributes: tracing.SQSAttributes(eventCtx),
+		})
 	}
+	defer func() {
+		for _, span := range spans {
+			span.End()
+		}
+	}()
 
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	output, err := r.client.SendMessageBatch(sendCtx, &sqs.SendMessageBatchInput{QueueUrl: aws.String(r.opts.QueueURL), Entries: entries})
 	cancel()
 	if err != nil {
+		for _, span := range spans {
+			span.SetStatus(codes.Error, err.Error())
+		}
 		return sendOutcome{retry: ids}, err
 	}
 
@@ -243,6 +271,7 @@ func (r *Relay) send(ctx context.Context, batch []Event) (sendOutcome, error) {
 		if !found {
 			continue
 		}
+		spans[event.ID.String()].SetStatus(codes.Error, aws.ToString(failed.Code))
 		if failed.SenderFault {
 			r.logRefused(event, aws.ToString(failed.Code), aws.ToString(failed.Message))
 			outcome.refused = append(outcome.refused, event.ID)
@@ -253,6 +282,21 @@ func (r *Relay) send(ctx context.Context, batch []Event) (sendOutcome, error) {
 		outcome.retry = append(outcome.retry, event.ID)
 	}
 	return outcome, nil
+}
+
+// startSpan abre o span da publicação de um evento, filho do trace de quem o
+// gravou. Evento sem trace abre um trace novo a partir daqui.
+func (r *Relay) startSpan(ctx context.Context, event Event) (context.Context, trace.Span) {
+	queue := r.opts.QueueURL[strings.LastIndex(r.opts.QueueURL, "/")+1:]
+	return tracing.Tracer().Start(tracing.WithTraceParent(ctx, event.TraceParent), "publish "+queue,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "aws_sqs"),
+			attribute.String("messaging.operation.type", "send"),
+			attribute.String("messaging.destination.name", queue),
+			attribute.String("messaging.message.id", event.ID.String()),
+			attribute.String("estaby.event.type", event.Type),
+		))
 }
 
 // mark grava os desfechos, uma escrita por desfecho.

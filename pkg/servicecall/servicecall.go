@@ -1,5 +1,6 @@
 // Package servicecall é o transporte das chamadas de um serviço a outro: assina
-// o token de serviço, aplica timeout e passa tudo por um circuit breaker.
+// o token de serviço, aplica timeout, passa tudo por um circuit breaker e leva o
+// trace de quem chama no cabeçalho traceparent.
 //
 // Cada client de infra guarda o próprio Caller, com breaker nomeado por
 // destino: um serviço fora do ar não abre o circuito de outro.
@@ -19,6 +20,7 @@ import (
 
 	"github.com/felipedenardo/estaby-common/pkg/circuitbreaker"
 	"github.com/felipedenardo/estaby-common/pkg/security"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // ErrUnavailable é o destino que não respondeu: falha de transporte, timeout,
@@ -58,7 +60,10 @@ func New(name, subject, audience, baseURL string, privateKey *rsa.PrivateKey, ti
 		audience:   audience,
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		privateKey: privateKey,
-		httpClient: &http.Client{Timeout: timeout},
+		// Cada chamada é um span ("catalog GET"), e o destino recebe o
+		// traceparent: o span dele fica filho deste, no mesmo trace.
+		httpClient: &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(http.DefaultTransport,
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return name + " " + r.Method }))},
 		cb: circuitbreaker.New(circuitbreaker.Settings{
 			Name:             name,
 			MaxHalfOpenReqs:  1,

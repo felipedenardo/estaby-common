@@ -3,7 +3,7 @@
 Biblioteca Go compartilhada pelos microsserviços do ecossistema Estaby.
 Guarda a **infraestrutura** que todo serviço precisa igual (autenticação de
 usuário e de serviço, servidor HTTP, respostas de erro, chamada entre
-serviços, filas, circuit breaker, transação, cache, métricas), para que cada
+serviços, filas, circuit breaker, transação, cache, métricas, trace), para que cada
 serviço só escreva a própria regra de negócio.
 
 **Para ir mais fundo:** [como funciona e por quê](docs/design.md): a cadeia de
@@ -33,6 +33,7 @@ algo falha.
 | `pkg/cache` | cache no Redis com chave versionada e invalidação por geração | [cache](docs/design.md#cache-com-invalidação-por-geração) |
 | `pkg/redisclient` | cliente Redis a partir das variáveis padrão (`REDIS_*`) | [autenticação](docs/design.md#autenticação-de-usuário) |
 | `pkg/metrics` | Prometheus: métricas HTTP, contadores e gauges, medição de jobs, servidor de métricas do worker | [métricas](docs/design.md#servidor-http-e-métricas) |
+| `pkg/tracing` | trace entre os serviços (OpenTelemetry): liga o envio, leva o contexto no HTTP, nas mensagens SQS e no outbox (`tracingtest` grava em memória para teste) | [trace](docs/design.md#trace-entre-os-serviços) |
 | `pkg/http` · `pkg/response` | respostas padrão (sucesso, paginação, erro), com mensagens em português | [respostas](docs/design.md#respostas-e-erros) |
 | `pkg/validation` | validação de payload e validadores BR (`br_document`, `br_phone`, `br_zip`) | [respostas](docs/design.md#respostas-e-erros) |
 | `pkg/calendar` | somar meses caindo no mesmo dia, sem transbordar fevereiro; quem decide o dia do ciclo é o serviço dono | — |
@@ -57,6 +58,7 @@ srv := httpserver.New(logger, httpserver.Options{
 ```
 
 - **O caminho mais curto é copiar o bootstrap de um serviço existente.** A montagem com fx está em `go-fx-wiring.md`, e as regras de uso (servicecall em toda chamada a outro serviço, UnitOfWork, outbox) nas convenções do `estaby-stack` (`.claude/conventions/`).
+- **Trace:** `tracing.Setup("<serviço>-api", logger)` no bootstrap da API e do worker, com a função devolvida no desligamento. O resto vem pronto nos pacotes que atravessam a fronteira; o serviço só grava o `trace_parent` no outbox e manda `tracing.SQSAttributes(ctx)` no publisher direto.
 - **Em teste:** `persistence.NewNoopUnitOfWork()` roda a transação sem banco, e `routecheck` confere as rotas da unidade.
 
 ## Versionamento e release
